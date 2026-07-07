@@ -1,9 +1,12 @@
 import requests
+import urllib.parse
 
 from util.proxy.ProxyState import ProxyStateRegistry
 
 
 class ProxyManager:
+    SOURCE_IP_PROXY_SCHEME = "sourceip"
+
     def __init__(
         self,
         proxy_string: str = "none",
@@ -37,6 +40,15 @@ class ProxyManager:
         if proxy.lower() in {"none", "direct"}:
             return "none"
         return proxy
+
+    @classmethod
+    def is_source_ip_proxy(cls, proxy: str | None) -> bool:
+        if not proxy:
+            return False
+        return (
+            urllib.parse.urlsplit(str(proxy).strip()).scheme.lower()
+            == cls.SOURCE_IP_PROXY_SCHEME
+        )
 
     @classmethod
     def parse_proxy_list(
@@ -73,6 +85,8 @@ class ProxyManager:
             return ""
         if proxy.lower() in {"none", "direct"}:
             return "直连"
+        if ProxyManager.is_source_ip_proxy(proxy):
+            return proxy
         if "://" not in proxy:
             return proxy
 
@@ -123,7 +137,7 @@ class ProxyManager:
 
     def apply_to_session(self, session: requests.Session) -> None:
         session.trust_env = False
-        if self.current_proxy == "none":
+        if self.current_proxy == "none" or self.is_source_ip_proxy(self.current_proxy):
             session.proxies = {}
             return
         session.proxies = {

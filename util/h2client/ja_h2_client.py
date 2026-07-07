@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import random
 import socket
@@ -38,6 +39,45 @@ SourceIPProvider = Callable[[], list["SourceAddress"]]
 ConnectionFactory = Callable[..., H2Connection]
 SlotChooser = Callable[[Sequence["ConnectionSlot"]], "ConnectionSlot"]
 FallbackClientFactory = Callable[..., Any]
+SOURCE_IP_PROXY_SCHEME = "sourceip"
+
+
+def _is_source_ip_proxy(value: str | None) -> bool:
+    if not value:
+        return False
+    return (
+        urllib.parse.urlsplit(str(value).strip()).scheme.lower()
+        == SOURCE_IP_PROXY_SCHEME
+    )
+
+
+def _source_address_from_source_ip_proxy(value: str) -> "SourceAddress":
+    parsed = urllib.parse.urlsplit(value.strip())
+    if parsed.scheme.lower() != SOURCE_IP_PROXY_SCHEME:
+        raise ValueError(f"not a source IP proxy URL: {value!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid source IP proxy URL: {value!r}") from exc
+    if port is not None or parsed.username or parsed.password:
+        raise ValueError(
+            f"source IP proxy URL must not include auth or port: {value!r}"
+        )
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError(f"source IP proxy URL only accepts an IP host: {value!r}")
+    if not parsed.hostname:
+        raise ValueError(f"source IP proxy URL is missing an IP host: {value!r}")
+
+    source_ip = urllib.parse.unquote(parsed.hostname)
+    try:
+        ip = ipaddress.ip_address(source_ip.split("%", 1)[0])
+    except ValueError as exc:
+        raise ValueError(f"invalid source IP proxy URL host: {value!r}") from exc
+    return SourceAddress(
+        ip=source_ip,
+        family="ipv6" if ip.version == 6 else "ipv4",
+        interface_alias=SOURCE_IP_PROXY_SCHEME,
+    )
 
 
 def _normalize_fanout_sources(
@@ -794,22 +834,28 @@ class ProxyPoolCreateV2FanoutJA3H2Client(_CreateV2FanoutJA3H2Client):
         if not proxies:
             proxies = [None]
         self._proxy_pool = proxies
+        fallback_proxy = None if _is_source_ip_proxy(proxy) else proxy
         super().__init__(
-            proxy=proxy,
+            proxy=fallback_proxy,
             source_ip_provider=self._proxy_sources,
             **kwargs,
         )
 
     def _proxy_sources(self) -> list[SourceAddress]:
-        return [
-            SourceAddress(
-                ip="direct" if proxy is None else f"proxy-{index + 1}",
-                family="auto",
-                interface_alias="direct" if proxy is None else "proxy",
-                proxy_url=proxy,
+        sources: list[SourceAddress] = []
+        for index, proxy in enumerate(self._proxy_pool):
+            if proxy is not None and _is_source_ip_proxy(proxy):
+                sources.append(_source_address_from_source_ip_proxy(proxy))
+                continue
+            sources.append(
+                SourceAddress(
+                    ip="direct" if proxy is None else f"proxy-{index + 1}",
+                    family="auto",
+                    interface_alias="direct" if proxy is None else "proxy",
+                    proxy_url=proxy,
+                )
             )
-            for index, proxy in enumerate(self._proxy_pool)
-        ]
+        return sources
 
     def _request(
         self,

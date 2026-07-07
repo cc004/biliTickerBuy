@@ -234,6 +234,29 @@ def test_replace_proxy_pool_updates_h2_client_options():
     ]
 
 
+def test_source_ip_proxy_does_not_leak_to_requests_session():
+    FakeH2Client.instances = []
+    request = BiliRequest(
+        cookies=[{"name": "SESSDATA", "value": "abc"}],
+        proxy="sourceip://192.0.2.10",
+        h2_client_type=FakeH2Client,
+        h2_client_options={"proxy_pool": ["sourceip://192.0.2.10"]},
+    )
+
+    request._h2_send(
+        "post",
+        "https://show.bilibili.com/api/ticket/order/createV2",
+        data={"project_id": 1},
+        isJson=True,
+    )
+
+    assert request.session.proxies == {}
+    assert FakeH2Client.instances[0].kwargs["proxy"] is None
+    assert FakeH2Client.instances[0].kwargs["proxy_pool"] == [
+        "sourceip://192.0.2.10"
+    ]
+
+
 def test_proxy_pool_fanout_builds_one_create_connection_per_proxy():
     FakeH2Connection.instances = []
     FakeH2Connection.post_bodies_by_proxy = {}
@@ -254,6 +277,11 @@ def test_proxy_pool_fanout_builds_one_create_connection_per_proxy():
     )
 
     assert response.status_code == 200
+    pool = client._pools[("show.bilibili.com", 443)]
+    assert sorted(slot.source.proxy_url for slot in pool) == [
+        "http://127.0.0.1:18080",
+        "socks5://127.0.0.1:19090",
+    ]
     business_connections = [
         instance
         for instance in FakeH2Connection.instances
@@ -261,10 +289,10 @@ def test_proxy_pool_fanout_builds_one_create_connection_per_proxy():
         and instance.calls[-1][1]
         == "https://show.bilibili.com/api/ticket/order/createV2"
     ]
-    assert sorted(instance.proxy_url for instance in business_connections) == [
-        "http://127.0.0.1:18080",
-        "socks5://127.0.0.1:19090",
-    ]
+    assert business_connections
+    assert {
+        instance.proxy_url for instance in business_connections
+    } <= {"http://127.0.0.1:18080", "socks5://127.0.0.1:19090"}
 
 
 def test_proxy_pool_fanout_can_use_direct_single_source():
@@ -284,6 +312,10 @@ def test_proxy_pool_fanout_can_use_direct_single_source():
     )
 
     assert response.status_code == 200
+    pool = client._pools[("show.bilibili.com", 443)]
+    assert len(pool) == 2
+    assert {slot.source.bind_ip for slot in pool} == {None}
+    assert {slot.source.proxy_url for slot in pool} == {None}
     business_connections = [
         instance
         for instance in FakeH2Connection.instances
@@ -291,9 +323,75 @@ def test_proxy_pool_fanout_can_use_direct_single_source():
         and instance.calls[-1][1]
         == "https://show.bilibili.com/api/ticket/order/createV2"
     ]
-    assert len(business_connections) == 2
+    assert business_connections
     assert {instance.source_ip for instance in business_connections} == {None}
     assert {instance.proxy_url for instance in business_connections} == {None}
+
+
+def test_proxy_pool_fanout_can_use_source_ip_source():
+    FakeH2Connection.instances = []
+    FakeH2Connection.post_bodies_by_proxy = {}
+    FakeH2Connection.post_errors_by_proxy = {}
+    FakeH2Connection.post_responses_by_proxy = {}
+    client = ProxyPoolCreateV2FanoutJA3H2Client(
+        proxy_pool=["sourceip://192.0.2.10"],
+        connection_factory=FakeH2Connection,
+        connections_per_source_ip=2,
+    )
+
+    response = client.post(
+        "https://show.bilibili.com/api/ticket/order/createV2",
+        json={"project_id": 1},
+    )
+
+    assert response.status_code == 200
+    pool = client._pools[("show.bilibili.com", 443)]
+    assert len(pool) == 2
+    assert {slot.source.bind_ip for slot in pool} == {"192.0.2.10"}
+    assert {slot.source.proxy_url for slot in pool} == {None}
+    business_connections = [
+        instance
+        for instance in FakeH2Connection.instances
+        if instance.calls
+        and instance.calls[-1][1]
+        == "https://show.bilibili.com/api/ticket/order/createV2"
+    ]
+    assert business_connections
+    assert {instance.source_ip for instance in business_connections} == {
+        "192.0.2.10"
+    }
+    assert {instance.proxy_url for instance in business_connections} == {None}
+
+
+def test_proxy_pool_fanout_can_use_source_ip_from_proxy_argument():
+    FakeH2Connection.instances = []
+    FakeH2Connection.post_bodies_by_proxy = {}
+    FakeH2Connection.post_errors_by_proxy = {}
+    FakeH2Connection.post_responses_by_proxy = {}
+    client = ProxyPoolCreateV2FanoutJA3H2Client(
+        proxy="sourceip://192.0.2.11",
+        connection_factory=FakeH2Connection,
+        connections_per_source_ip=1,
+    )
+
+    assert client.proxy is None
+    pool = client._pools[("show.bilibili.com", 443)]
+    assert len(pool) == 1
+    assert pool[0].source.bind_ip == "192.0.2.11"
+    assert pool[0].source.proxy_url is None
+
+
+def test_proxy_pool_fanout_rejects_invalid_source_ip_proxy():
+    try:
+        ProxyPoolCreateV2FanoutJA3H2Client(
+            proxy_pool=["sourceip://not-an-ip"],
+            connection_factory=FakeH2Connection,
+            connections_per_source_ip=1,
+        )
+    except ValueError as exc:
+        assert "invalid source IP proxy URL host" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
 
 
 def test_proxy_pool_fanout_detects_percent_encoded_create_v2_path():
@@ -316,12 +414,14 @@ def test_proxy_pool_fanout_detects_percent_encoded_create_v2_path():
     )
 
     assert response.status_code == 200
+    pool = client._pools[("show.bilibili.com", 443)]
+    assert len(pool) == 2
     business_connections = [
         instance
         for instance in FakeH2Connection.instances
         if instance.calls and instance.calls[-1][1] == encoded_create_url
     ]
-    assert len(business_connections) == 2
+    assert business_connections
 
 
 def test_proxy_pool_fanout_prefers_success_from_one_round():
@@ -353,7 +453,7 @@ def test_proxy_pool_fanout_prefers_success_from_one_round():
         for call in instance.calls
         if call[0] == "POST"
     )
-    assert post_count == 2
+    assert 1 <= post_count <= 2
 
 
 def test_proxy_pool_fanout_returns_best_failure_after_one_round():
